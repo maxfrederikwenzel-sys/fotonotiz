@@ -6,7 +6,7 @@
  * nur die Sprachaufnahme geht zur Auswertung an Google.
  */
 
-const VERSION = '1.1';
+const VERSION = '1.4';
 const API = 'https://generativelanguage.googleapis.com/v1beta';
 const MAX_REC_SEC = 300; // 5 Minuten – passt sicher in eine Gemini-Anfrage
 
@@ -17,6 +17,21 @@ const fmtDate = t => new Date(t).toLocaleString('de-DE', { day: '2-digit', month
 const fmtSec = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const mb = b => (b / 1048576).toLocaleString('de-DE', { maximumFractionDigits: 1 });
 const titleOf = n => n.title || `Notiz vom ${new Date(n.created).toLocaleDateString('de-DE')}`;
+
+// Strich-Icons (24×24), Farbe kommt aus dem Text drumherum.
+const ICONS = {
+  camera: '<path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.5"/>',
+  video: '<rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="M15.5 10.5 21 7.5v9l-5.5-3z"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
+  stop: '<rect x="7" y="7" width="10" height="10" rx="2.5" fill="currentColor" stroke="none"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  gallery: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/>',
+  share: '<path d="M12 3v12M7.5 7.5 12 3l4.5 4.5"/><path d="M5 12v6.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V12"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/>',
+  trash: '<path d="M4 7h16M9.5 7V4h5v3M6 7l1 13h10l1-13"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+};
+const icon = (name, size = 24) => `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
 // ---------- Einstellungen ----------
 const S = {
@@ -72,8 +87,11 @@ const objURL = b => { const u = URL.createObjectURL(b); pageURLs.push(u); return
 let editing = false;
 
 function setHeader(title, back) {
-  $('#title').textContent = title;
+  const t = $('#title');
+  t.textContent = title;
+  t.classList.toggle('date', !back);
   $('#backBtn').hidden = !back;
+  $('#settingsBtn').hidden = location.hash === '#/einstellungen';
 }
 $('#backBtn').addEventListener('click', () => { location.hash = '#/'; });
 $('#settingsBtn').addEventListener('click', () => { location.hash = '#/einstellungen'; });
@@ -106,24 +124,30 @@ function badge(n) {
 }
 
 async function showList() {
-  setHeader('Fotonotiz', false);
+  setHeader(new Date().toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long' }), false);
   const notes = (await Notes.all()).sort((a, b) => b.created - a.created);
   const iosBrowser = /iPhone|iPad|iPod/.test(navigator.userAgent) && !navigator.standalone;
+  const hour = new Date().getHours();
+  const greet = hour < 11 ? 'Guten Morgen' : hour < 18 ? 'Hallo' : 'Guten Abend';
   view.innerHTML = `
+    <section class="hero">
+      <h1>${greet}</h1>
+      <p>${notes.length ? `${notes.length} Notiz${notes.length === 1 ? '' : 'en'} gespeichert` : 'Foto machen, dazu sprechen – fertig.'}</p>
+    </section>
     ${iosBrowser ? `<div class="banner">Tipp: Unten in Safari auf <b>Teilen</b> tippen und <b>„Zum Home-Bildschirm“</b> wählen. Dann die App nur noch über das neue Symbol öffnen.</div>` : ''}
-    ${!S.key ? `<div class="banner">Einmalig einrichten: <a href="#/einstellungen">Gemini-Schlüssel eintragen</a></div>` : ''}
-    ${notes.length > 4 ? `<input type="search" id="q" placeholder="🔍 Suchen …" autocomplete="off">` : ''}
+    ${!S.key ? `<a class="banner link-card" href="#/einstellungen"><b>Einmalig einrichten</b><span>Gemini-Schlüssel eintragen →</span></a>` : ''}
+    ${notes.length > 4 ? `<label class="search">${icon('search', 20)}<input type="search" id="q" placeholder="Suchen …" autocomplete="off"></label>` : ''}
     <ul class="list" id="list"></ul>
-    ${notes.length ? '' : `<p class="empty">Noch keine Notizen.<br>Unten auf <b>„Neue Notiz“</b> tippen.</p>`}
-    <div class="fabwrap"><a class="btn big primary" href="#/neu">＋ Neue Notiz</a></div>`;
+    ${notes.length ? '' : `<div class="empty card">${icon('camera', 40)}<p>Noch keine Notizen.<br>Unten auf <b>„Neue Notiz“</b> tippen.</p></div>`}
+    <div class="fabwrap"><a class="btn big primary" href="#/neu">${icon('plus')} Neue Notiz</a></div>`;
   const list = $('#list');
   const draw = q => {
     q = (q || '').trim().toLowerCase();
     const shown = q ? notes.filter(n => [n.title, n.summary, n.transcript].join(' ').toLowerCase().includes(q)) : notes;
     list.innerHTML = shown.map(n => {
-      const icon = n.mediaType === 'video' ? '🎥' : n.mediaType === 'photo' ? '📷' : '🎤';
+      const ph = icon(n.mediaType === 'video' ? 'video' : n.mediaType === 'photo' ? 'camera' : 'mic', 28);
       return `<li><a class="item" href="#/n/${n.id}">
-        <div class="thumb${n.mediaType === 'video' ? ' vid' : ''}">${n.thumb ? `<img src="${n.thumb}" alt="">` : icon}</div>
+        <div class="thumb${n.mediaType === 'video' ? ' vid' : ''}">${n.thumb ? `<img src="${n.thumb}" alt="">` : ph}</div>
         <div><div class="t">${esc(titleOf(n))}</div><div class="d">${esc(fmtDate(n.created))}${badge(n)}</div></div>
       </a></li>`;
     }).join('') || (q ? '<p class="empty">Nichts gefunden.</p>' : '');
@@ -157,10 +181,10 @@ function showNew() {
         <button class="link" id="rmMedia">Anderes Foto/Video nehmen</button>`
       : `
         <div class="row">
-          <button class="btn big" id="bPhoto">📷 Foto</button>
-          <button class="btn big" id="bVideo">🎥 Video</button>
+          <button class="tile" id="bPhoto">${icon('camera', 32)}<span>Foto</span></button>
+          <button class="tile" id="bVideo">${icon('video', 32)}<span>Video</span></button>
         </div>
-        <button class="link" id="bGallery">oder aus den Fotos auswählen</button>`}
+        <button class="link" id="bGallery">${icon('gallery', 18)} Aus den Fotos auswählen</button>`}
     </section>
     <section class="step">
       <h2>2. Dazu sprechen</h2>
@@ -236,14 +260,16 @@ function renderRec() {
   const box = $('#rec');
   if (!box || !draft) return;
   if (isRecording()) {
-    box.innerHTML = `<button class="recbtn on" id="recBtn">⏹ Fertig &nbsp;<span id="recT">${fmtSec((Date.now() - rec.t0) / 1000)}</span></button>
-      <p class="hint">Zum Beenden tippen. Höchstens ${MAX_REC_SEC / 60} Minuten.</p>`;
+    box.innerHTML = `<div class="recwrap"><button class="recbtn on" id="recBtn" aria-label="Aufnahme beenden">${icon('stop', 40)}</button>
+      <div class="rectime" id="recT">${fmtSec((Date.now() - rec.t0) / 1000)}</div>
+      <p class="hint">Zum Beenden tippen · höchstens ${MAX_REC_SEC / 60} Minuten</p></div>`;
   } else if (draft.audio) {
     box.innerHTML = `<audio controls src="${draft.audioURL}"></audio>
       <button class="link" id="recBtn">Nochmal neu aufnehmen</button>`;
   } else {
-    box.innerHTML = `<button class="recbtn" id="recBtn">🎤 Tippen und sprechen</button>
-      <p class="hint">Einfach erzählen, was Sache ist – z. B. „Hier muss ein M6-Loch gebohrt werden …“</p>`;
+    box.innerHTML = `<div class="recwrap"><button class="recbtn" id="recBtn" aria-label="Aufnahme starten">${icon('mic', 40)}</button>
+      <div class="reclabel">Tippen und sprechen</div>
+      <p class="hint">Einfach erzählen, was Sache ist – z. B. „Hier muss ein M6-Loch gebohrt werden …“</p></div>`;
   }
   $('#recBtn').addEventListener('click', () => {
     if (isRecording()) return stopRec(false);
@@ -346,12 +372,12 @@ async function showNote(id) {
     <p class="meta">${esc(fmtDate(n.created))}</p>
     ${status}
     ${n.summary ? `<div class="card summary">${esc(n.summary)}</div>` : ''}
-    ${audio ? `<div class="card"><h3>🎤 Originalaufnahme</h3><audio controls preload="metadata" src="${objURL(audio)}"></audio></div>` : ''}
+    ${audio ? `<div class="card"><h3>${icon('mic', 18)} Originalaufnahme</h3><audio controls preload="metadata" src="${objURL(audio)}"></audio></div>` : ''}
     ${n.transcript ? `<details class="card"><summary>Wörtliches Transkript</summary><p class="transcript">${esc(n.transcript)}</p></details>` : ''}
     <div class="actions">
-      <button class="btn" id="share">📤 Teilen</button>
-      <button class="btn" id="edit" ${busy.has(id) ? 'disabled' : ''}>✏️ Ändern</button>
-      <button class="btn danger wide" id="del">Löschen</button>
+      <button class="btn" id="share">${icon('share', 20)} Teilen</button>
+      <button class="btn" id="edit" ${busy.has(id) ? 'disabled' : ''}>${icon('edit', 20)} Ändern</button>
+      <button class="btn danger wide" id="del">${icon('trash', 20)} Löschen</button>
     </div>
   </article>`;
 
@@ -482,28 +508,41 @@ async function transcribe(blob) {
     },
   });
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (!S.model) await refreshModels(S.key);
-    let r;
+  if (!S.model) await refreshModels(S.key);
+  // Gewähltes Modell zuerst; ist es überlastet oder abgeschaltet, die nächsten Flash-Modelle probieren.
+  const stable = S.models.filter(n => /^gemini-\d+(\.\d+)?-flash(-lite)?$/.test(n));
+  const tryModels = [S.model, ...stable.filter(n => !/lite/.test(n)), ...stable.filter(n => /lite/.test(n))]
+    .filter((n, i, a) => n && a.indexOf(n) === i).slice(0, 5);
+  let lastErr;
+  for (const model of tryModels) {
+    let r, j;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 45000); // hängt ein Modell, das nächste nehmen
     try {
-      r = await fetch(`${API}/models/${S.model}:generateContent`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.key }, body,
+      r = await fetch(`${API}/models/${model}:generateContent`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.key }, body, signal: ac.signal,
       });
-    } catch {
+      j = await r.json().catch(() => ({}));
+    } catch (e) {
+      if (e.name === 'AbortError') { lastErr = fail(geminiError(503, '')); continue; }
       throw fail('Keine Internetverbindung. Wird automatisch nachgeholt, sobald wieder Netz da ist.', true);
-    }
+    } finally { clearTimeout(timer); }
     if (r.ok) {
-      const j = await r.json();
       const cand = j.candidates?.[0];
       const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
       if (!text) throw fail(`Gemini hat keine Antwort geliefert (${cand?.finishReason || j.promptFeedback?.blockReason || 'unbekannt'}).`);
-      try { return JSON.parse(text); } catch { throw fail('Die Antwort von Gemini war unlesbar.'); }
+      let out;
+      try { out = JSON.parse(text); } catch { throw fail('Die Antwort von Gemini war unlesbar.'); }
+      S.model = model; // dieses Modell hat geklappt → beim nächsten Mal zuerst nehmen
+      return out;
     }
-    const err = await r.json().catch(() => ({}));
-    const msg = err.error?.message || r.statusText;
-    if (r.status === 404 && attempt === 0) { S.model = ''; continue; } // Modell abgeschaltet → neu wählen
-    throw fail(geminiError(r.status, msg));
+    const msg = j.error?.message || r.statusText;
+    lastErr = fail(geminiError(r.status, msg));
+    if (r.status === 404 && model === S.model) S.model = ''; // abgeschaltet → beim nächsten Mal neu wählen
+    if (r.status === 404 || r.status === 429 || r.status >= 500) continue;
+    throw lastErr;
   }
+  throw lastErr || fail('Kein Gemini-Modell erreichbar.');
 }
 
 function geminiError(status, msg) {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#1f2328">
+  <meta name="theme-color" content="#0b1424">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -16,9 +16,13 @@
 </head>
 <body>
   <header class="top">
-    <button id="backBtn" class="iconbtn" aria-label="Zurück" hidden>‹</button>
-    <h1 id="title">Fotonotiz</h1>
-    <button id="settingsBtn" class="iconbtn" aria-label="Einstellungen">⚙︎</button>
+    <button id="backBtn" class="iconbtn" aria-label="Zurück" hidden>
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg>
+    </button>
+    <div id="title" class="date">Fotonotiz</div>
+    <button id="settingsBtn" class="iconbtn" aria-label="Einstellungen">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M19 7h1M4 17h3M13 17h7"/><circle cx="16" cy="7" r="2.5"/><circle cx="10" cy="17" r="2.5"/></svg>
+    </button>
   </header>
   <main id="view"></main>
 
