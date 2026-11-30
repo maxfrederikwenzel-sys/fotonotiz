@@ -6,7 +6,7 @@
  * nur die Sprachaufnahme geht zur Auswertung an Google.
  */
 
-const VERSION = '1.5';
+const VERSION = '1.6';
 const API = 'https://generativelanguage.googleapis.com/v1beta';
 const MAX_REC_SEC = 300; // 5 Minuten – passt sicher in eine Gemini-Anfrage
 
@@ -489,7 +489,7 @@ const fail = (msg, retry = false) => Object.assign(new Error(msg), { retry });
 
 async function transcribe(blob) {
   let audio = blob;
-  try { audio = await toWav16k(blob); } catch (e) { console.warn('WAV-Umwandlung fehlgeschlagen, sende Original', e); }
+  try { audio = await Promise.race([toWav16k(blob), new Promise((_, rej) => setTimeout(() => rej(new Error('Zeitüberschreitung')), 15000))]); } catch (e) { console.warn('WAV-Umwandlung fehlgeschlagen, sende Original', e); }
   const mimeType = audio.type === 'audio/wav' ? 'audio/wav' : (audio.type || 'audio/mp4').split(';')[0];
   const data = await blobToBase64(audio);
   if (data.length > 19e6) throw fail('Die Aufnahme ist zu lang für die Auswertung.');
@@ -509,40 +509,64 @@ async function transcribe(blob) {
   });
 
   if (!S.model) await refreshModels(S.key);
-  // Gewähltes Modell zuerst; ist es überlastet oder abgeschaltet, die nächsten Flash-Modelle probieren.
+  // Reihenfolge: zuletzt erfolgreiches Modell, dann die schnellen Lite-Modelle, dann die großen.
   const stable = S.models.filter(n => /^gemini-\d+(\.\d+)?-flash(-lite)?$/.test(n));
-  const tryModels = [S.model, ...stable.filter(n => !/lite/.test(n)), ...stable.filter(n => /lite/.test(n))]
-    .filter((n, i, a) => n && a.indexOf(n) === i).slice(0, 5);
-  let lastErr;
-  for (const model of tryModels) {
-    let r, j;
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 45000); // hängt ein Modell, das nächste nehmen
-    try {
-      r = await fetch(`${API}/models/${model}:generateContent`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.key }, body, signal: ac.signal,
+  const tryModels = [S.model, ...stable.filter(n => /lite/.test(n)), ...stable.filter(n => !/lite/.test(n))]
+    .filter((n, i, a) => n && a.indexOf(n) === i).slice(0, 6);
+
+  // Gestaffelt: antwortet ein Modell nicht binnen 12 s, startet parallel das nächste.
+  // Die erste brauchbare Antwort gewinnt, alle anderen Anfragen werden abgebrochen.
+  return new Promise((resolve, reject) => {
+    const ctrls = [];
+    let idx = 0, running = 0, done = false, lastErr;
+    const finish = (fn, v) => { if (done) return; done = true; ctrls.forEach(c => c.abort()); fn(v); };
+    const launch = () => {
+      if (done || idx >= tryModels.length) return;
+      const model = tryModels[idx++];
+      const ac = new AbortController(); ctrls.push(ac);
+      const hard = setTimeout(() => ac.abort(), 60000);
+      const hedge = setTimeout(launch, 12000);
+      running++;
+      callModel(model, body, ac.signal).then(out => {
+        S.model = model; // hat geklappt → beim nächsten Mal zuerst nehmen
+        finish(resolve, out);
+      }, e => {
+        clearTimeout(hedge);
+        if (done) return;
+        lastErr = e;
+        if (e.status === 404 && model === S.model) S.model = '';
+        if (e.fatal) return finish(reject, e);
+        launch();
+      }).finally(() => {
+        clearTimeout(hard); running--;
+        if (!done && !running && idx >= tryModels.length) finish(reject, lastErr || fail('Kein Gemini-Modell erreichbar.'));
       });
-      j = await r.json().catch(() => ({}));
-    } catch (e) {
-      if (e.name === 'AbortError') { lastErr = fail(geminiError(503, '')); continue; }
-      throw fail('Keine Internetverbindung. Wird automatisch nachgeholt, sobald wieder Netz da ist.', true);
-    } finally { clearTimeout(timer); }
-    if (r.ok) {
-      const cand = j.candidates?.[0];
-      const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
-      if (!text) throw fail(`Gemini hat keine Antwort geliefert (${cand?.finishReason || j.promptFeedback?.blockReason || 'unbekannt'}).`);
-      let out;
-      try { out = JSON.parse(text); } catch { throw fail('Die Antwort von Gemini war unlesbar.'); }
-      S.model = model; // dieses Modell hat geklappt → beim nächsten Mal zuerst nehmen
-      return out;
-    }
-    const msg = j.error?.message || r.statusText;
-    lastErr = fail(geminiError(r.status, msg));
-    if (r.status === 404 && model === S.model) S.model = ''; // abgeschaltet → beim nächsten Mal neu wählen
-    if (r.status === 404 || r.status === 429 || r.status >= 500) continue;
-    throw lastErr;
+    };
+    launch();
+  });
+}
+
+async function callModel(model, body, signal) {
+  let r, j;
+  try {
+    r = await fetch(`${API}/models/${model}:generateContent`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.key }, body, signal,
+    });
+    j = await r.json().catch(() => ({}));
+  } catch (e) {
+    if (e.name === 'AbortError') throw fail(geminiError(503, ''));
+    throw fail('Keine Internetverbindung. Wird automatisch nachgeholt, sobald wieder Netz da ist.', true);
   }
-  throw lastErr || fail('Kein Gemini-Modell erreichbar.');
+  if (!r.ok) {
+    const e = fail(geminiError(r.status, j.error?.message || r.statusText));
+    e.status = r.status;
+    e.fatal = !(r.status === 404 || r.status === 429 || r.status >= 500);
+    throw e;
+  }
+  const cand = j.candidates?.[0];
+  const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+  if (!text) throw fail(`Gemini hat keine Antwort geliefert (${cand?.finishReason || j.promptFeedback?.blockReason || 'unbekannt'}).`);
+  try { return JSON.parse(text); } catch { throw fail('Die Antwort von Gemini war unlesbar.'); }
 }
 
 function geminiError(status, msg) {
