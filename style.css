@@ -139,6 +139,10 @@ p.empty { padding: 30px 0; }
 }
 .tile .ic { color: var(--accent); }
 .tile:active { background: var(--line); }
+.frames { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 8px; }
+.frame { padding: 0; border: 3px solid transparent; border-radius: 14px; overflow: hidden; background: var(--card-2); aspect-ratio: 1; cursor: pointer; }
+.frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.frame.on { border-color: var(--accent); }
 .preview { width: 100%; max-height: 50vh; border-radius: 18px; background: #000; display: block; object-fit: contain; }
 .recwrap { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 6px 0 2px; }
 .recbtn {

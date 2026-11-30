@@ -6,7 +6,7 @@
  * nur die Sprachaufnahme geht zur Auswertung an Google.
  */
 
-const VERSION = '1.6';
+const VERSION = '1.7';
 const API = 'https://generativelanguage.googleapis.com/v1beta';
 const MAX_REC_SEC = 300; // 5 Minuten – passt sicher in eine Gemini-Anfrage
 
@@ -158,7 +158,7 @@ async function showList() {
 
 // ---------- Neue Notiz ----------
 let draft = null;
-const newDraft = () => ({ media: null, mediaType: '', mediaURL: '', thumb: '', thumbP: null, audio: null, audioURL: '', dur: 0 });
+const newDraft = () => ({ media: null, mediaType: '', mediaURL: '', thumb: '', poster: '', frames: [], pick: 0, thumbP: null, audio: null, audioURL: '', dur: 0 });
 
 function discardDraft() {
   if (!draft) return;
@@ -176,7 +176,7 @@ function showNew() {
       <h2>1. Foto oder Video</h2>
       ${d.media ? `
         ${d.mediaType === 'video'
-          ? `<video class="preview" src="${d.mediaURL}" controls playsinline></video>`
+          ? `<video class="preview" src="${d.mediaURL}" controls playsinline ${d.poster ? `poster="${d.poster}"` : ''}></video><div id="frames"></div>`
           : `<img class="preview" src="${d.mediaURL}" alt="">`}
         <button class="link" id="rmMedia">Anderes Foto/Video nehmen</button>`
       : `
@@ -197,7 +197,7 @@ function showNew() {
   $('#bGallery')?.addEventListener('click', () => $('#pickGallery').click());
   $('#rmMedia')?.addEventListener('click', () => {
     URL.revokeObjectURL(d.mediaURL);
-    Object.assign(d, { media: null, mediaType: '', mediaURL: '', thumb: '', thumbP: null });
+    Object.assign(d, { media: null, mediaType: '', mediaURL: '', thumb: '', poster: '', frames: [], pick: 0, thumbP: null });
     showNew();
   });
   $('#discard')?.addEventListener('click', () => {
@@ -205,6 +205,26 @@ function showNew() {
   });
   $('#save').addEventListener('click', saveDraft);
   renderRec();
+  renderFrames();
+}
+
+function renderFrames() {
+  const box = $('#frames'), d = draft;
+  if (!box || !d) return;
+  const pv = $('video.preview');
+  if (pv && d.poster && pv.poster !== d.poster) pv.poster = d.poster;
+  if (d.frames.length < 2) {
+    box.innerHTML = d.thumbP && !d.thumb ? '<p class="hint"><span class="spinner"></span>Vorschaubild wird gesucht …</p>' : '';
+    return;
+  }
+  box.innerHTML = `<p class="hint">Bild für die Übersicht (zum Ändern antippen):</p>
+    <div class="frames">${d.frames.map((f, i) => `<button class="frame${i === d.pick ? ' on' : ''}" data-i="${i}" aria-label="Bild ${i + 1}"><img src="${f.thumb}" alt=""></button>`).join('')}</div>`;
+  box.querySelectorAll('.frame').forEach(b => b.addEventListener('click', () => {
+    const f = d.frames[+b.dataset.i];
+    Object.assign(d, { pick: +b.dataset.i, thumb: f.thumb, poster: f.poster });
+    const v = $('video.preview'); if (v) v.poster = f.poster;
+    renderFrames();
+  }));
 }
 
 function onPick(e) {
@@ -214,9 +234,13 @@ function onPick(e) {
   const isVideo = f.type.startsWith('video') || /\.(mov|mp4|m4v)$/i.test(f.name);
   const blob = f.type ? f : new Blob([f], { type: isVideo ? 'video/quicktime' : 'image/jpeg' });
   if (draft.mediaURL) URL.revokeObjectURL(draft.mediaURL);
-  Object.assign(draft, { media: blob, mediaType: isVideo ? 'video' : 'photo', mediaURL: URL.createObjectURL(blob), thumb: '' });
+  Object.assign(draft, { media: blob, mediaType: isVideo ? 'video' : 'photo', mediaURL: URL.createObjectURL(blob), thumb: '', poster: '', frames: [], pick: 0 });
   const d = draft;
-  d.thumbP = makeThumb(blob, d.mediaType).then(t => { d.thumb = t; });
+  const p = d.thumbP = makeThumb(blob, d.mediaType).then(r => {
+    if (d.thumbP !== p) return; // inzwischen anderes Video gewählt
+    Object.assign(d, r);
+    if (draft === d && location.hash === '#/neu') renderFrames();
+  });
   showNew();
 }
 for (const id of ['pickPhoto', 'pickVideo', 'pickGallery']) $('#' + id).addEventListener('change', onPick);
@@ -228,28 +252,110 @@ function drawThumb(src, w, h) {
   c.getContext('2d').drawImage(src, (size - dw) / 2, (size - dh) / 2, dw, dh);
   return c.toDataURL('image/jpeg', 0.7);
 }
+// Vorschaubild: bei Videos mehrere Bilder ansehen und das schärfste, gut belichtete nehmen.
 async function makeThumb(blob, type) {
-  const url = URL.createObjectURL(blob);
-  try {
-    if (type === 'photo') {
+  if (type === 'photo') {
+    const url = URL.createObjectURL(blob);
+    try {
       const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
-      return drawThumb(img, img.naturalWidth, img.naturalHeight);
+      return { thumb: drawThumb(img, img.naturalWidth, img.naturalHeight), poster: '', frames: [] };
+    } catch { return { thumb: '', poster: '', frames: [] }; } finally { URL.revokeObjectURL(url); }
+  }
+  const frames = await videoFrames(blob).catch(e => { console.warn('Vorschaubild', e); return []; });
+  if (!frames.length) return { thumb: '', poster: '', frames: [] };
+  const best = frames.reduce((a, f) => (f.score > a.score ? f : a));
+  return { thumb: best.thumb, poster: best.poster, frames, pick: frames.indexOf(best) };
+}
+
+async function videoFrames(blob) {
+  const url = URL.createObjectURL(blob);
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto';
+  v.setAttribute('muted', ''); v.setAttribute('playsinline', '');
+  // iOS liefert nur Bilder von Videos, die im Dokument hängen und einmal angespielt wurden.
+  v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none';
+  document.body.appendChild(v);
+  const wait = (ev, ms) => new Promise(res => {
+    const h = () => { clearTimeout(t); res(true); };
+    const t = setTimeout(() => { v.removeEventListener(ev, h); res(false); }, ms);
+    v.addEventListener(ev, h, { once: true });
+  });
+  try {
+    const loaded = wait('loadeddata', 10000);
+    v.src = url; v.load();
+    if (!(await loaded)) throw new Error('Video lädt nicht');
+    try { await v.play(); } catch {}
+    v.pause();
+    const dur = isFinite(v.duration) ? v.duration : 0;
+    const times = dur > 1.5 ? [0.15, 0.32, 0.5, 0.68, 0.85].map(f => Math.max(0.4, f * dur)) : [Math.min(0.3, dur / 2)];
+    const W = 96, H = Math.max(1, Math.round(W * (v.videoHeight || 1) / (v.videoWidth || 1)));
+    const sc = document.createElement('canvas'); sc.width = W; sc.height = H;
+    const sctx = sc.getContext('2d', { willReadFrequently: true });
+    const out = [];
+    for (const t of times) {
+      const seeked = wait('seeked', 4000);
+      v.currentTime = t;
+      if (!(await seeked)) continue;
+      await new Promise(r => setTimeout(r, 60));
+      sctx.drawImage(v, 0, 0, W, H);
+      const score = frameScore(sctx.getImageData(0, 0, W, H).data, W, H);
+      if (score < 0) continue; // komplett schwarz → kein echtes Bild bekommen
+      out.push({ t, score, thumb: drawThumb(v, v.videoWidth, v.videoHeight), poster: drawPoster(v) });
     }
-    return await new Promise(res => {
-      const v = document.createElement('video');
-      let seeking = false;
-      const done = x => { clearTimeout(timer); res(x); };
-      const timer = setTimeout(() => done(''), 8000);
-      const seek = () => { if (!seeking) { seeking = true; v.currentTime = Math.min(0.5, (v.duration || 1) / 2); } };
-      v.muted = true; v.playsInline = true; v.preload = 'auto';
-      v.onloadedmetadata = seek;
-      v.onloadeddata = seek;
-      v.onseeked = () => { try { done(drawThumb(v, v.videoWidth, v.videoHeight)); } catch { done(''); } };
-      v.onerror = () => done('');
-      v.src = url;
-      v.load();
-    });
-  } catch { return ''; } finally { URL.revokeObjectURL(url); }
+    return out;
+  } finally {
+    v.removeAttribute('src'); v.load(); v.remove();
+    URL.revokeObjectURL(url);
+  }
+}
+
+// Schärfe (Kantenstärke) × Belichtung × Kontrast. Negativ = leeres/schwarzes Bild.
+function frameScore(d, w, h) {
+  const g = new Float32Array(w * h);
+  let sum = 0;
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) { g[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2]; sum += g[i]; }
+  const mean = sum / g.length;
+  let v = 0; for (let i = 0; i < g.length; i++) v += (g[i] - mean) ** 2;
+  const sd = Math.sqrt(v / g.length);
+  if (mean < 4 && sd < 3) return -1;
+  let lap = 0, n = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x, L = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w];
+    lap += L * L; n++;
+  }
+  const sharp = Math.sqrt(lap / Math.max(1, n));
+  const expo = Math.max(0.05, 1 - Math.abs(mean - 125) / 125);
+  const contrast = Math.min(1, sd / 40);
+  return sharp * (0.3 + expo) * (0.3 + contrast);
+}
+
+function drawPoster(v) {
+  const k = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
+  const c = document.createElement('canvas');
+  c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.72);
+}
+
+// Ältere Videonotizen ohne gutes Vorschaubild im Hintergrund nachrüsten.
+let fixingThumbs = false;
+async function fixOldThumbs() {
+  if (fixingThumbs) return;
+  fixingThumbs = true;
+  try {
+    for (const n of await Notes.all()) {
+      if (n.mediaType !== 'video' || n.thumbV >= 2) continue;
+      const media = await Files.get(n.id + ':media');
+      if (!media) continue;
+      const r = await makeThumb(media, 'video');
+      const cur = await Notes.get(n.id);
+      if (!cur) continue;
+      cur.thumbV = 2;
+      if (r.thumb) { cur.thumb = r.thumb; cur.poster = r.poster; }
+      await Notes.put(cur);
+      changed(n.id);
+    }
+  } finally { fixingThumbs = false; }
 }
 
 // ---------- Sprachaufnahme ----------
@@ -334,7 +440,7 @@ async function saveDraft() {
       id, created: Date.now(), title: '', summary: '', transcript: '',
       status: d.audio ? 'wartet' : 'fertig', error: '',
       mediaType: d.mediaType, mediaMime: d.media?.type || '',
-      hasAudio: !!d.audio, audioMime: d.audio?.type || '', dur: d.dur, thumb: d.thumb,
+      hasAudio: !!d.audio, audioMime: d.audio?.type || '', dur: d.dur, thumb: d.thumb, poster: d.poster, thumbV: 2,
     };
     if (d.media) await Files.put(id + ':media', d.media);
     if (d.audio) await Files.put(id + ':audio', d.audio);
@@ -366,7 +472,7 @@ async function showNote(id) {
 
   view.innerHTML = `<article class="note">
     ${media ? (n.mediaType === 'video'
-      ? `<video class="media" src="${objURL(media)}" controls playsinline preload="metadata"></video>`
+      ? `<video class="media" src="${objURL(media)}" controls playsinline preload="metadata" ${n.poster ? `poster="${n.poster}"` : ''}></video>`
       : `<img class="media" src="${objURL(media)}" alt="">`) : ''}
     <h2>${esc(titleOf(n))}</h2>
     <p class="meta">${esc(fmtDate(n.created))}</p>
@@ -843,3 +949,4 @@ window.addEventListener('online', processQueue);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) processQueue(); });
 route();
 processQueue();
+setTimeout(fixOldThumbs, 1500);
