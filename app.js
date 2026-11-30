@@ -6,7 +6,7 @@
  * nur die Sprachaufnahme geht zur Auswertung an Google.
  */
 
-const VERSION = '1.4';
+const VERSION = '1.5';
 const API = 'https://generativelanguage.googleapis.com/v1beta';
 const MAX_REC_SEC = 300; // 5 Minuten – passt sicher in eine Gemini-Anfrage
 
@@ -658,9 +658,9 @@ async function showSettings() {
       await refreshModels(k);
       S.key = k;
       fillModels();
-      msg.textContent = '✅ Schlüssel funktioniert.';
+      msg.textContent = '✓ Schlüssel funktioniert.';
       processQueue();
-    } catch (e) { msg.textContent = '❌ ' + e.message; }
+    } catch (e) { msg.textContent = '✗ ' + e.message; }
   });
 
   $('#exp').addEventListener('click', exportBackup);
@@ -671,7 +671,7 @@ async function showSettings() {
     if (!f) return;
     const msg = $('#impMsg');
     msg.innerHTML = '<span class="spinner"></span>Spiele ein …';
-    try { msg.textContent = `✅ ${await importBackup(f)}`; } catch (err) { msg.textContent = '❌ ' + err.message; }
+    try { msg.textContent = `✓ ${await importBackup(f)}`; } catch (err) { msg.textContent = '✗ ' + err.message; }
   };
 
   const est = await navigator.storage?.estimate?.().catch(() => null);
@@ -715,7 +715,7 @@ async function exportBackup() {
     });
   } catch (e) {
     console.error(e);
-    out.innerHTML = `<p class="hint">❌ ${esc(e.message)}</p>`;
+    out.innerHTML = `<p class="hint">✗ ${esc(e.message)}</p>`;
   } finally {
     btn.disabled = false; btn.textContent = 'Sicherung erstellen';
   }

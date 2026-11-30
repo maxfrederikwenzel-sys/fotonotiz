@@ -1,6 +1,6 @@
 // Hält die App offline verfügbar (z. B. in der Garage ohne Netz).
 // Liefert sofort aus dem Cache und holt im Hintergrund die neueste Version.
-const CACHE = 'fotonotiz-v5';
+const CACHE = 'fotonotiz-v6';
 const FILES = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
