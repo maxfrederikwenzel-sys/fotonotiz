@@ -181,3 +181,44 @@ details.card summary { font-weight: 700; cursor: pointer; color: var(--muted); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .stack > * + * { margin-top: 12px; }
 .center { text-align: center; }
+
+/* Mehrere Bilder */
+.thumb .count {
+  position: absolute; left: 6px; top: 6px; min-width: 22px; padding: 2px 7px;
+  font-size: 13px; font-weight: 800; text-align: center;
+  color: #071430; background: var(--accent); border-radius: 99px;
+}
+.strip { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 12px; }
+.sitem { position: relative; aspect-ratio: 1; }
+.sthumb {
+  display: grid; place-items: center; width: 100%; height: 100%; padding: 0; overflow: hidden;
+  border: 3px solid transparent; border-radius: 14px; background: var(--card-2); color: var(--muted); cursor: pointer;
+}
+.sthumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sitem.on .sthumb { border-color: var(--accent); }
+.sitem.vid .sthumb::after {
+  content: "▶"; position: absolute; left: 7px; bottom: 7px; font-size: 9px; color: #fff;
+  background: rgba(2, 5, 11, .75); border-radius: 99px; padding: 2px 4px 2px 6px;
+}
+.sitem.gone { opacity: .3; }
+.sdel {
+  position: absolute; top: -7px; right: -7px; width: 28px; height: 28px; padding: 0;
+  border-radius: 50%; border: 2px solid var(--card); background: #ffffff; color: #071430;
+  font-size: 13px; font-weight: 800; cursor: pointer; display: grid; place-items: center;
+}
+.addrow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+.addrow .btn { min-height: 52px; padding: 0 8px; font-size: 16px; gap: 6px; }
+
+.gallery {
+  display: flex; overflow-x: auto; scroll-snap-type: x mandatory; gap: 0;
+  border-radius: var(--radius); background: #000; scrollbar-width: none;
+}
+.gallery::-webkit-scrollbar { display: none; }
+.gallery .slide { flex: 0 0 100%; scroll-snap-align: center; display: grid; place-items: center; }
+.gallery .media { border-radius: 0; }
+.galcount { text-align: center; color: var(--muted); font-size: 15px; margin: 8px 0 0; }
+
+.aud + .aud { margin-top: 14px; }
+.audmeta { color: var(--muted); font-size: 15px; font-weight: 600; margin: 0 0 6px; }
+details .audmeta { margin-top: 14px; }
+.actions[hidden] { display: none; }

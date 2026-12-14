@@ -6,7 +6,7 @@
  * nur die Sprachaufnahme geht zur Auswertung an Google.
  */
 
-const VERSION = '1.7';
+const VERSION = '2.0';
 const API = 'https://generativelanguage.googleapis.com/v1beta';
 const MAX_REC_SEC = 300; // 5 Minuten – passt sicher in eine Gemini-Anfrage
 
@@ -69,10 +69,21 @@ async function tx(store, mode, fn) {
     t.onabort = () => rej(t.error || new Error('Speichern abgebrochen'));
   });
 }
+// Notiz-Format 2: Listen von Bildern/Videos und Sprachaufnahmen.
+// Alte Notizen (ein Medium, eine Aufnahme) werden beim Lesen umgedeutet; ihre Dateien behalten die alten Schlüssel.
+function norm(n) {
+  if (!n || n.v >= 2) return n;
+  const media = n.mediaType ? [{ key: n.id + ':media', type: n.mediaType, mime: n.mediaMime || '', thumb: n.thumb || '', poster: n.poster || '', thumbV: n.thumbV || 0 }] : [];
+  const audios = n.hasAudio ? [{ key: n.id + ':audio', mime: n.audioMime || '', dur: n.dur || 0, created: n.created, transcript: n.transcript || '', done: n.status === 'fertig' }] : [];
+  const { mediaType, mediaMime, hasAudio, audioMime, dur, thumb, poster, thumbV, transcript, ...rest } = n;
+  return { ...rest, v: 2, media, audios };
+}
+const fileKey = (id, kind) => `${id}:${kind}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+const transcriptOf = n => n.audios.filter(a => a.transcript).map(a => a.transcript).join('\n\n');
 const Notes = {
-  all: () => tx('notes', 'readonly', s => s.getAll()),
-  get: id => tx('notes', 'readonly', s => s.get(id)),
-  put: n => tx('notes', 'readwrite', s => s.put(n)),
+  all: async () => (await tx('notes', 'readonly', s => s.getAll())).map(norm),
+  get: async id => norm(await tx('notes', 'readonly', s => s.get(id))),
+  put: n => tx('notes', 'readwrite', s => s.put(norm(n))),
   del: id => tx('notes', 'readwrite', s => s.delete(id)),
 };
 const Files = {
@@ -100,7 +111,8 @@ async function route() {
   while (pageURLs.length) URL.revokeObjectURL(pageURLs.pop());
   editing = false;
   const h = location.hash || '#/';
-  if (h !== '#/neu' && isRecording()) stopRec(false);
+  // Entwurf behält die Aufnahme; ein angefangener Nachtrag in einer Notiz wird beim Verlassen verworfen.
+  if (isRecording() && h !== rec.hash) stopRec(rec.hash !== '#/neu');
   window.scrollTo(0, 0);
   if (h.startsWith('#/n/')) return showNote(h.slice(4));
   if (h === '#/neu') return showNew();
@@ -110,7 +122,7 @@ async function route() {
 window.addEventListener('hashchange', route);
 
 function changed(id) {
-  if (editing) return;
+  if (editing || isRecording()) return;
   const h = location.hash || '#/';
   if (h === '#/' || h === '#/n/' + id) route();
 }
@@ -143,11 +155,13 @@ async function showList() {
   const list = $('#list');
   const draw = q => {
     q = (q || '').trim().toLowerCase();
-    const shown = q ? notes.filter(n => [n.title, n.summary, n.transcript].join(' ').toLowerCase().includes(q)) : notes;
+    const shown = q ? notes.filter(n => [n.title, n.summary, transcriptOf(n)].join(' ').toLowerCase().includes(q)) : notes;
     list.innerHTML = shown.map(n => {
-      const ph = icon(n.mediaType === 'video' ? 'video' : n.mediaType === 'photo' ? 'camera' : 'mic', 28);
+      const m = n.media[0];
+      const ph = icon(m?.type === 'video' ? 'video' : m ? 'camera' : 'mic', 28);
+      const more = n.media.length > 1 ? `<span class="count">${n.media.length}</span>` : '';
       return `<li><a class="item" href="#/n/${n.id}">
-        <div class="thumb${n.mediaType === 'video' ? ' vid' : ''}">${n.thumb ? `<img src="${n.thumb}" alt="">` : ph}</div>
+        <div class="thumb${m?.type === 'video' ? ' vid' : ''}">${m?.thumb ? `<img src="${m.thumb}" alt="">` : ph}${more}</div>
         <div><div class="t">${esc(titleOf(n))}</div><div class="d">${esc(fmtDate(n.created))}${badge(n)}</div></div>
       </a></li>`;
     }).join('') || (q ? '<p class="empty">Nichts gefunden.</p>' : '');
@@ -157,28 +171,47 @@ async function showList() {
 }
 
 // ---------- Neue Notiz ----------
+const MAX_MEDIA = 10;
 let draft = null;
-const newDraft = () => ({ media: null, mediaType: '', mediaURL: '', thumb: '', poster: '', frames: [], pick: 0, thumbP: null, audio: null, audioURL: '', dur: 0 });
+let pickTarget = null; // null = Entwurf, sonst die ID der Notiz, die Bilder bekommt
+const newDraft = () => ({ items: [], sel: 0, audio: null, audioURL: '', dur: 0 });
 
 function discardDraft() {
   if (!draft) return;
-  if (isRecording()) stopRec(true);
-  if (draft.mediaURL) URL.revokeObjectURL(draft.mediaURL);
+  if (isRecording() && rec.hash === '#/neu') stopRec(true);
+  draft.items.forEach(it => { it.dead = true; URL.revokeObjectURL(it.url); });
   if (draft.audioURL) URL.revokeObjectURL(draft.audioURL);
   draft = null;
+}
+
+function pickMedia(kind, target = null) {
+  pickTarget = target;
+  $({ photo: '#pickPhoto', video: '#pickVideo', gallery: '#pickGallery' }[kind]).click();
 }
 
 function showNew() {
   setHeader('Neue Notiz', true);
   const d = draft ||= newDraft();
+  d.sel = Math.max(0, Math.min(d.sel, d.items.length - 1));
+  const it = d.items[d.sel];
   view.innerHTML = `
     <section class="step">
-      <h2>1. Foto oder Video</h2>
-      ${d.media ? `
-        ${d.mediaType === 'video'
-          ? `<video class="preview" src="${d.mediaURL}" controls playsinline ${d.poster ? `poster="${d.poster}"` : ''}></video><div id="frames"></div>`
-          : `<img class="preview" src="${d.mediaURL}" alt="">`}
-        <button class="link" id="rmMedia">Anderes Foto/Video nehmen</button>`
+      <h2>1. Fotos oder Videos</h2>
+      ${it ? `
+        ${it.type === 'video'
+          ? `<video class="preview" src="${it.url}" controls playsinline ${it.poster ? `poster="${it.poster}"` : ''}></video><div id="frames"></div>`
+          : `<img class="preview" src="${it.url}" alt="">`}
+        ${d.items.length > 1 ? `<div class="strip">${d.items.map((x, i) => `<div class="sitem${i === d.sel ? ' on' : ''}${x.type === 'video' ? ' vid' : ''}">
+            <button class="sthumb" data-i="${i}" aria-label="Bild ${i + 1} ansehen">${x.thumb ? `<img src="${x.thumb}" alt="">` : icon(x.type === 'video' ? 'video' : 'camera', 22)}</button>
+            <button class="sdel" data-i="${i}" aria-label="Bild ${i + 1} entfernen">✕</button></div>`).join('')}</div>`
+        : `<button class="link" id="rmOnly">Dieses Foto/Video entfernen</button>`}
+        ${d.items.length < MAX_MEDIA ? `
+          <p class="hint">${d.items.length === 1 ? 'Noch mehr Bilder dazu, z. B. vorher und nachher oder von einer anderen Seite?' : `${d.items.length} Fotos/Videos · weitere hinzufügen:`}</p>
+          <div class="addrow">
+            <button class="btn" id="bPhoto">${icon('camera', 20)} Foto</button>
+            <button class="btn" id="bVideo">${icon('video', 20)} Video</button>
+            <button class="btn" id="bGallery">${icon('gallery', 20)} Fotos</button>
+          </div>` : ''}`
       : `
         <div class="row">
           <button class="tile" id="bPhoto">${icon('camera', 32)}<span>Foto</span></button>
@@ -191,15 +224,19 @@ function showNew() {
       <div id="rec"></div>
     </section>
     <button class="btn big primary" id="save">Speichern</button>
-    ${d.media || d.audio ? '<p class="center"><button class="link danger" id="discard">Verwerfen</button></p>' : ''}`;
-  $('#bPhoto')?.addEventListener('click', () => $('#pickPhoto').click());
-  $('#bVideo')?.addEventListener('click', () => $('#pickVideo').click());
-  $('#bGallery')?.addEventListener('click', () => $('#pickGallery').click());
-  $('#rmMedia')?.addEventListener('click', () => {
-    URL.revokeObjectURL(d.mediaURL);
-    Object.assign(d, { media: null, mediaType: '', mediaURL: '', thumb: '', poster: '', frames: [], pick: 0, thumbP: null });
+    ${d.items.length || d.audio ? '<p class="center"><button class="link danger" id="discard">Verwerfen</button></p>' : ''}`;
+  $('#bPhoto')?.addEventListener('click', () => pickMedia('photo'));
+  $('#bVideo')?.addEventListener('click', () => pickMedia('video'));
+  $('#bGallery')?.addEventListener('click', () => pickMedia('gallery'));
+  const removeItem = i => {
+    const [x] = d.items.splice(i, 1);
+    if (x) { x.dead = true; URL.revokeObjectURL(x.url); }
+    if (d.sel >= i && d.sel > 0) d.sel--;
     showNew();
-  });
+  };
+  $('#rmOnly')?.addEventListener('click', () => removeItem(0));
+  view.querySelectorAll('.sthumb').forEach(b => b.addEventListener('click', () => { d.sel = +b.dataset.i; showNew(); }));
+  view.querySelectorAll('.sdel').forEach(b => b.addEventListener('click', () => removeItem(+b.dataset.i)));
   $('#discard')?.addEventListener('click', () => {
     if (confirm('Diese Notiz verwerfen?')) { discardDraft(); location.hash = '#/'; }
   });
@@ -211,36 +248,58 @@ function showNew() {
 function renderFrames() {
   const box = $('#frames'), d = draft;
   if (!box || !d) return;
+  const it = d.items[d.sel];
+  if (!it || it.type !== 'video') return;
   const pv = $('video.preview');
-  if (pv && d.poster && pv.poster !== d.poster) pv.poster = d.poster;
-  if (d.frames.length < 2) {
-    box.innerHTML = d.thumbP && !d.thumb ? '<p class="hint"><span class="spinner"></span>Vorschaubild wird gesucht …</p>' : '';
+  if (pv && it.poster && pv.poster !== it.poster) pv.poster = it.poster;
+  if (it.frames.length < 2) {
+    box.innerHTML = it.pending ? '<p class="hint"><span class="spinner"></span>Vorschaubild wird gesucht …</p>' : '';
     return;
   }
   box.innerHTML = `<p class="hint">Bild für die Übersicht (zum Ändern antippen):</p>
-    <div class="frames">${d.frames.map((f, i) => `<button class="frame${i === d.pick ? ' on' : ''}" data-i="${i}" aria-label="Bild ${i + 1}"><img src="${f.thumb}" alt=""></button>`).join('')}</div>`;
+    <div class="frames">${it.frames.map((f, i) => `<button class="frame${i === it.pick ? ' on' : ''}" data-i="${i}" aria-label="Bild ${i + 1}"><img src="${f.thumb}" alt=""></button>`).join('')}</div>`;
   box.querySelectorAll('.frame').forEach(b => b.addEventListener('click', () => {
-    const f = d.frames[+b.dataset.i];
-    Object.assign(d, { pick: +b.dataset.i, thumb: f.thumb, poster: f.poster });
+    const f = it.frames[+b.dataset.i];
+    Object.assign(it, { pick: +b.dataset.i, thumb: f.thumb, poster: f.poster });
     const v = $('video.preview'); if (v) v.poster = f.poster;
+    const st = view.querySelector(`.sthumb[data-i="${d.sel}"]`); if (st) st.innerHTML = `<img src="${f.thumb}" alt="">`;
     renderFrames();
   }));
 }
 
+const mediaOf = f => {
+  const isVideo = f.type.startsWith('video') || /\.(mov|mp4|m4v)$/i.test(f.name || '');
+  return { blob: f.type ? f : new Blob([f], { type: isVideo ? 'video/quicktime' : 'image/jpeg' }), type: isVideo ? 'video' : 'photo' };
+};
+// Vorschaubilder nacheinander erzeugen – mehrere Videos gleichzeitig überfordern das iPhone.
+let thumbChain = Promise.resolve();
+const queueThumb = (blob, type) => (thumbChain = thumbChain.then(() => makeThumb(blob, type), () => makeThumb(blob, type)));
+
 function onPick(e) {
-  const f = e.target.files[0];
+  const files = [...e.target.files];
   e.target.value = '';
-  if (!f || !draft) return;
-  const isVideo = f.type.startsWith('video') || /\.(mov|mp4|m4v)$/i.test(f.name);
-  const blob = f.type ? f : new Blob([f], { type: isVideo ? 'video/quicktime' : 'image/jpeg' });
-  if (draft.mediaURL) URL.revokeObjectURL(draft.mediaURL);
-  Object.assign(draft, { media: blob, mediaType: isVideo ? 'video' : 'photo', mediaURL: URL.createObjectURL(blob), thumb: '', poster: '', frames: [], pick: 0 });
+  const target = pickTarget;
+  pickTarget = null;
+  if (!files.length) return;
+  if (target) return addMediaToNote(target, files);
+  if (!draft) return;
   const d = draft;
-  const p = d.thumbP = makeThumb(blob, d.mediaType).then(r => {
-    if (d.thumbP !== p) return; // inzwischen anderes Video gewählt
-    Object.assign(d, r);
-    if (draft === d && location.hash === '#/neu') renderFrames();
-  });
+  const room = MAX_MEDIA - d.items.length;
+  if (files.length > room) alert(`Höchstens ${MAX_MEDIA} Fotos/Videos pro Notiz – ${room === 1 ? 'eins wird' : `die ersten ${room} werden`} übernommen.`);
+  for (const f of files.slice(0, room)) {
+    const { blob, type } = mediaOf(f);
+    const it = { blob, type, url: URL.createObjectURL(blob), thumb: '', poster: '', frames: [], pick: 0, pending: true };
+    d.items.push(it);
+    it.thumbP = queueThumb(blob, type).then(r => {
+      Object.assign(it, r, { pending: false });
+      if (draft !== d || it.dead || location.hash !== '#/neu') return;
+      const i = d.items.indexOf(it);
+      const b = view.querySelector(`.sthumb[data-i="${i}"]`);
+      if (b && it.thumb) b.innerHTML = `<img src="${it.thumb}" alt="">`;
+      if (i === d.sel) renderFrames();
+    });
+  }
+  d.sel = d.items.length - 1;
   showNew();
 }
 for (const id of ['pickPhoto', 'pickVideo', 'pickGallery']) $('#' + id).addEventListener('change', onPick);
@@ -337,38 +396,43 @@ function drawPoster(v) {
   return c.toDataURL('image/jpeg', 0.72);
 }
 
-// Ältere Videonotizen ohne gutes Vorschaubild im Hintergrund nachrüsten.
+// Ältere Videos ohne gutes Vorschaubild im Hintergrund nachrüsten.
 let fixingThumbs = false;
 async function fixOldThumbs() {
   if (fixingThumbs) return;
   fixingThumbs = true;
   try {
     for (const n of await Notes.all()) {
-      if (n.mediaType !== 'video' || n.thumbV >= 2) continue;
-      const media = await Files.get(n.id + ':media');
-      if (!media) continue;
-      const r = await makeThumb(media, 'video');
-      const cur = await Notes.get(n.id);
-      if (!cur) continue;
-      cur.thumbV = 2;
-      if (r.thumb) { cur.thumb = r.thumb; cur.poster = r.poster; }
-      await Notes.put(cur);
-      changed(n.id);
+      for (const m of n.media) {
+        if (m.type !== 'video' || m.thumbV >= 2) continue;
+        const blob = await Files.get(m.key);
+        const r = blob ? await makeThumb(blob, 'video') : {};
+        const cur = await Notes.get(n.id);
+        const cm = cur?.media.find(x => x.key === m.key);
+        if (!cm) continue;
+        cm.thumbV = 2;
+        if (r.thumb) { cm.thumb = r.thumb; cm.poster = r.poster; }
+        await Notes.put(cur);
+        changed(n.id);
+      }
     }
   } finally { fixingThumbs = false; }
 }
 
 // ---------- Sprachaufnahme ----------
-const rec = { mr: null, stream: null, chunks: [], t0: 0, timer: null, cancel: false };
+// Ein Aufnahmegerät für beides: neue Notiz und Nachtrag in einer bestehenden Notiz.
+const rec = { mr: null, stream: null, chunks: [], t0: 0, timer: null, cancel: false, hash: '' };
 const isRecording = () => !!rec.mr && rec.mr.state === 'recording';
+
+const recRunningHTML = () => `<div class="recwrap"><button class="recbtn on" id="recBtn" aria-label="Aufnahme beenden">${icon('stop', 40)}</button>
+  <div class="rectime" id="recT">${fmtSec((Date.now() - rec.t0) / 1000)}</div>
+  <p class="hint">Zum Beenden tippen · höchstens ${MAX_REC_SEC / 60} Minuten</p></div>`;
 
 function renderRec() {
   const box = $('#rec');
   if (!box || !draft) return;
   if (isRecording()) {
-    box.innerHTML = `<div class="recwrap"><button class="recbtn on" id="recBtn" aria-label="Aufnahme beenden">${icon('stop', 40)}</button>
-      <div class="rectime" id="recT">${fmtSec((Date.now() - rec.t0) / 1000)}</div>
-      <p class="hint">Zum Beenden tippen · höchstens ${MAX_REC_SEC / 60} Minuten</p></div>`;
+    box.innerHTML = recRunningHTML();
   } else if (draft.audio) {
     box.innerHTML = `<audio controls src="${draft.audioURL}"></audio>
       <button class="link" id="recBtn">Nochmal neu aufnehmen</button>`;
@@ -380,12 +444,20 @@ function renderRec() {
   $('#recBtn').addEventListener('click', () => {
     if (isRecording()) return stopRec(false);
     if (draft.audio && !confirm('Die bisherige Aufnahme wird ersetzt. Weiter?')) return;
-    startRec();
+    startRec({
+      render: renderRec,
+      done: (blob, dur) => {
+        if (!draft) return;
+        if (draft.audioURL) URL.revokeObjectURL(draft.audioURL);
+        Object.assign(draft, { audio: blob, audioURL: URL.createObjectURL(blob), dur });
+      },
+      after: () => { if (location.hash === '#/neu') showNew(); },
+    });
   });
-  $('#save').disabled = isRecording() || !(draft.media || draft.audio);
+  $('#save').disabled = isRecording() || !(draft.items.length || draft.audio);
 }
 
-async function startRec() {
+async function startRec({ render, done, after }) {
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
     alert('Dieses Gerät kann hier leider keine Sprachaufnahme machen.');
     return;
@@ -398,19 +470,16 @@ async function startRec() {
   }
   const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(m => MediaRecorder.isTypeSupported(m)) || '';
   const mr = new MediaRecorder(rec.stream, mime ? { mimeType: mime } : undefined);
-  rec.mr = mr; rec.chunks = []; rec.cancel = false;
+  rec.mr = mr; rec.chunks = []; rec.cancel = false; rec.hash = location.hash || '#/';
   mr.ondataavailable = e => { if (e.data && e.data.size) rec.chunks.push(e.data); };
   mr.onstop = () => {
     rec.stream?.getTracks().forEach(t => t.stop());
     rec.stream = null; rec.mr = null;
-    if (rec.cancel || !draft) return;
+    if (rec.cancel) return;
     const blob = new Blob(rec.chunks, { type: (mr.mimeType || mime || 'audio/mp4').split(';')[0] });
     if (blob.size < 500) alert('Die Aufnahme ist leer. Bitte nochmal versuchen.');
-    else {
-      if (draft.audioURL) URL.revokeObjectURL(draft.audioURL);
-      Object.assign(draft, { audio: blob, audioURL: URL.createObjectURL(blob), dur: Math.round((Date.now() - rec.t0) / 1000) });
-    }
-    if (location.hash === '#/neu') showNew();
+    else done(blob, Math.round((Date.now() - rec.t0) / 1000));
+    after?.();
   };
   mr.start(1000);
   rec.t0 = Date.now();
@@ -420,7 +489,7 @@ async function startRec() {
     if (t) t.textContent = fmtSec(s);
     if (s >= MAX_REC_SEC) stopRec(false);
   }, 250);
-  renderRec();
+  render();
 }
 
 function stopRec(cancel) {
@@ -430,20 +499,24 @@ function stopRec(cancel) {
 
 async function saveDraft() {
   const d = draft;
-  if (!d || !(d.media || d.audio)) return;
+  if (!d || !(d.items.length || d.audio)) return;
   const btn = $('#save');
   btn.disabled = true; btn.textContent = 'Speichere …';
   try {
-    if (d.thumbP) await d.thumbP;
+    await Promise.all(d.items.map(it => it.thumbP));
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-    const n = {
-      id, created: Date.now(), title: '', summary: '', transcript: '',
-      status: d.audio ? 'wartet' : 'fertig', error: '',
-      mediaType: d.mediaType, mediaMime: d.media?.type || '',
-      hasAudio: !!d.audio, audioMime: d.audio?.type || '', dur: d.dur, thumb: d.thumb, poster: d.poster, thumbV: 2,
-    };
-    if (d.media) await Files.put(id + ':media', d.media);
-    if (d.audio) await Files.put(id + ':audio', d.audio);
+    const now = Date.now();
+    const n = { v: 2, id, created: now, title: '', summary: '', status: d.audio ? 'wartet' : 'fertig', error: '', media: [], audios: [] };
+    for (const it of d.items) {
+      const key = fileKey(id, 'm');
+      await Files.put(key, it.blob);
+      n.media.push({ key, type: it.type, mime: it.blob.type || '', thumb: it.thumb, poster: it.poster, thumbV: 2 });
+    }
+    if (d.audio) {
+      const key = fileKey(id, 'a');
+      await Files.put(key, d.audio);
+      n.audios.push({ key, mime: d.audio.type || '', dur: d.dur, created: now, transcript: '', done: false });
+    }
     await Notes.put(n);
     navigator.storage?.persist?.().catch(() => {});
     discardDraft();
@@ -457,69 +530,209 @@ async function saveDraft() {
 }
 
 // ---------- Notiz ansehen ----------
+let galleryToEnd = '';
+
 async function showNote(id) {
   setHeader('Notiz', true);
   const n = await Notes.get(id);
   if (!n) { location.replace('#/'); return; }
-  const media = n.mediaType ? await Files.get(id + ':media') : null;
-  const audio = n.hasAudio ? await Files.get(id + ':audio') : null;
+  const media = await Promise.all(n.media.map(m => Files.get(m.key)));
+  const audios = await Promise.all(n.audios.map(a => Files.get(a.key)));
   if (location.hash !== '#/n/' + id) return;
 
+  const nachtrag = n.audios.some(a => a.done);
   let status = '';
   if (busy.has(id)) status = '<div class="status"><span class="spinner"></span>Wird ausgewertet …</div>';
-  else if (n.status === 'wartet') status = `<div class="status">${S.key ? esc(n.error || 'Wartet auf Auswertung.') : 'Noch kein Gemini-Schlüssel eingetragen. <a href="#/einstellungen">Jetzt eintragen</a>'}<br><button class="btn" id="retry">Jetzt auswerten</button></div>`;
+  else if (n.status === 'wartet') status = `<div class="status">${S.key ? esc(n.error || (nachtrag ? 'Der Nachtrag wartet auf Auswertung.' : 'Wartet auf Auswertung.')) : 'Noch kein Gemini-Schlüssel eingetragen. <a href="#/einstellungen">Jetzt eintragen</a>'}<br><button class="btn" id="retry">Jetzt auswerten</button></div>`;
   else if (n.status === 'fehler') status = `<div class="status err">${esc(n.error || 'Auswertung fehlgeschlagen.')}<br><button class="btn" id="retry">Nochmal versuchen</button></div>`;
 
+  const one = (m, b) => !b ? '' : m.type === 'video'
+    ? `<video class="media" src="${objURL(b)}" controls playsinline preload="metadata" ${m.poster ? `poster="${m.poster}"` : ''}></video>`
+    : `<img class="media" src="${objURL(b)}" alt="">`;
+  const gallery = n.media.length > 1
+    ? `<div class="gallery" id="gal">${n.media.map((m, i) => `<div class="slide">${one(m, media[i])}</div>`).join('')}</div>
+       <p class="galcount" id="galN">1 / ${n.media.length} · zum Blättern wischen</p>`
+    : n.media.length ? one(n.media[0], media[0]) : '';
+  const multi = n.audios.length > 1;
+  const said = n.audios.filter(a => a.transcript);
+
   view.innerHTML = `<article class="note">
-    ${media ? (n.mediaType === 'video'
-      ? `<video class="media" src="${objURL(media)}" controls playsinline preload="metadata" ${n.poster ? `poster="${n.poster}"` : ''}></video>`
-      : `<img class="media" src="${objURL(media)}" alt="">`) : ''}
+    ${gallery}
     <h2>${esc(titleOf(n))}</h2>
     <p class="meta">${esc(fmtDate(n.created))}</p>
     ${status}
     ${n.summary ? `<div class="card summary">${esc(n.summary)}</div>` : ''}
-    ${audio ? `<div class="card"><h3>${icon('mic', 18)} Originalaufnahme</h3><audio controls preload="metadata" src="${objURL(audio)}"></audio></div>` : ''}
-    ${n.transcript ? `<details class="card"><summary>Wörtliches Transkript</summary><p class="transcript">${esc(n.transcript)}</p></details>` : ''}
-    <div class="actions">
+    ${n.audios.length ? `<div class="card"><h3>${icon('mic', 18)} ${multi ? 'Sprachaufnahmen' : 'Originalaufnahme'}</h3>
+      ${n.audios.map((a, i) => `<div class="aud">${multi ? `<p class="audmeta">${i ? 'Nachtrag' : 'Erste Aufnahme'} · ${esc(fmtDate(a.created))}</p>` : ''}
+        ${audios[i] ? `<audio controls preload="metadata" src="${objURL(audios[i])}"></audio>` : ''}</div>`).join('')}
+    </div>` : ''}
+    ${said.length ? `<details class="card"><summary>Wörtliches Transkript</summary>
+      ${said.map(a => `${said.length > 1 ? `<p class="audmeta">${esc(fmtDate(a.created))}</p>` : ''}<p class="transcript">${esc(a.transcript)}</p>`).join('')}
+    </details>` : ''}
+    <div id="addBox"></div>
+    <div class="actions" id="actions">
+      <button class="btn" id="addAudio" ${busy.has(id) ? 'disabled' : ''}>${icon('mic', 20)} Dazusprechen</button>
+      <button class="btn" id="addMedia" ${n.media.length >= MAX_MEDIA ? 'disabled' : ''}>${icon('plus', 20)} Foto/Video</button>
       <button class="btn" id="share">${icon('share', 20)} Teilen</button>
       <button class="btn" id="edit" ${busy.has(id) ? 'disabled' : ''}>${icon('edit', 20)} Ändern</button>
       <button class="btn danger wide" id="del">${icon('trash', 20)} Löschen</button>
     </div>
   </article>`;
 
+  const gal = $('#gal');
+  if (gal) {
+    const upd = () => { $('#galN').textContent = `${Math.round(gal.scrollLeft / gal.clientWidth) + 1} / ${n.media.length} · zum Blättern wischen`; };
+    gal.addEventListener('scroll', upd, { passive: true });
+    if (galleryToEnd === id) {
+      // Zum neu hinzugefügten Bild springen – nochmal, sobald die Bilder geladen sind (nur in der ersten Sekunde).
+      const t0 = Date.now();
+      const toEnd = () => { if (Date.now() - t0 < 1000) { gal.scrollLeft = gal.scrollWidth; upd(); } };
+      toEnd(); requestAnimationFrame(toEnd);
+      gal.querySelectorAll('img').forEach(m => m.addEventListener('load', toEnd, { once: true }));
+      gal.querySelectorAll('video').forEach(m => m.addEventListener('loadedmetadata', toEnd, { once: true }));
+    }
+    // Läuft ein Video und man wischt weiter, das Video anhalten.
+    gal.addEventListener('scroll', () => gal.querySelectorAll('video').forEach(v => { if (!v.paused) { const r = v.getBoundingClientRect(); if (r.right < 40 || r.left > innerWidth - 40) v.pause(); } }), { passive: true });
+  }
+  galleryToEnd = '';
+
   $('#retry')?.addEventListener('click', async () => {
     if (!S.key) { location.hash = '#/einstellungen'; return; }
-    n.status = 'wartet'; n.error = '';
-    await Notes.put(n);
+    const cur = await Notes.get(id);
+    cur.status = 'wartet'; cur.error = '';
+    await Notes.put(cur);
     processQueue();
+  });
+  $('#addAudio').addEventListener('click', () => renderAddRec(n));
+  $('#addMedia').addEventListener('click', () => {
+    editing = true;
+    $('#actions').hidden = true;
+    $('#addBox').innerHTML = `<div class="card stack"><h3>${icon('plus', 18)} Foto oder Video hinzufügen</h3>
+      <div class="addrow">
+        <button class="btn" id="aPhoto">${icon('camera', 20)} Foto</button>
+        <button class="btn" id="aVideo">${icon('video', 20)} Video</button>
+        <button class="btn" id="aGallery">${icon('gallery', 20)} Fotos</button>
+      </div>
+      <button class="link" id="aCancel">Abbrechen</button></div>`;
+    $('#aPhoto').addEventListener('click', () => pickMedia('photo', id));
+    $('#aVideo').addEventListener('click', () => pickMedia('video', id));
+    $('#aGallery').addEventListener('click', () => pickMedia('gallery', id));
+    $('#aCancel').addEventListener('click', () => { editing = false; route(); });
+    $('#addBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
   $('#share').addEventListener('click', () => shareNote(n, media));
   $('#edit').addEventListener('click', () => editNote(n));
   $('#del').addEventListener('click', async () => {
     if (!confirm('Diese Notiz wirklich löschen?\nDas lässt sich nicht rückgängig machen.')) return;
     await Notes.del(id);
-    await Files.del(id + ':media');
-    await Files.del(id + ':audio');
+    for (const x of [...n.media, ...n.audios]) await Files.del(x.key);
     location.replace('#/');
   });
+}
+
+// Nachtrag: weitere Sprachaufnahme an eine bestehende Notiz hängen.
+function renderAddRec(n, blob, dur) {
+  const box = $('#addBox');
+  if (!box) return;
+  editing = true;
+  $('#actions').hidden = true;
+  const back = () => { editing = false; route(); };
+  if (isRecording()) {
+    box.innerHTML = `<div class="card">${recRunningHTML()}</div>`;
+    $('#recBtn').addEventListener('click', () => stopRec(false));
+  } else if (blob) {
+    box.innerHTML = `<div class="card stack"><h3>${icon('mic', 18)} Nachtrag</h3>
+      <audio controls src="${objURL(blob)}"></audio>
+      <button class="btn big primary" id="arSave">Zur Notiz hinzufügen</button>
+      <p class="center"><button class="link danger" id="arDrop">Verwerfen</button></p></div>`;
+    $('#arDrop').addEventListener('click', back);
+    $('#arSave').addEventListener('click', async () => {
+      $('#arSave').disabled = true;
+      try {
+        const cur = await Notes.get(n.id);
+        if (!cur) return location.replace('#/');
+        const key = fileKey(n.id, 'a');
+        await Files.put(key, blob);
+        cur.audios.push({ key, mime: blob.type || '', dur, created: Date.now(), transcript: '', done: false });
+        cur.status = 'wartet'; cur.error = '';
+        await Notes.put(cur);
+        back();
+        processQueue();
+      } catch (e) {
+        alert('Speichern hat nicht geklappt: ' + (e.message || e));
+        $('#arSave').disabled = false;
+      }
+    });
+  } else {
+    box.innerHTML = `<div class="card"><div class="recwrap">
+      <button class="recbtn" id="recBtn" aria-label="Aufnahme starten">${icon('mic', 40)}</button>
+      <div class="reclabel">Nachtrag sprechen</div>
+      <p class="hint">Zum Beispiel „Teil ist bestellt“ oder „Erledigt, hat gepasst“. Die Zusammenfassung wird danach ergänzt.</p>
+      <button class="link" id="arCancel">Abbrechen</button></div></div>`;
+    $('#arCancel').addEventListener('click', back);
+    $('#recBtn').addEventListener('click', () => startRec({
+      render: () => renderAddRec(n),
+      done: (b, d) => { if (location.hash === '#/n/' + n.id) renderAddRec(n, b, d); },
+    }));
+  }
+  box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+async function addMediaToNote(id, files) {
+  const box = $('#addBox');
+  if (box && location.hash === '#/n/' + id) box.innerHTML = '<div class="status"><span class="spinner"></span>Wird hinzugefügt …</div>';
+  editing = true;
+  try {
+    for (const f of files) {
+      const n = await Notes.get(id);
+      if (!n) break;
+      if (n.media.length >= MAX_MEDIA) { alert(`Höchstens ${MAX_MEDIA} Fotos/Videos pro Notiz.`); break; }
+      const { blob, type } = mediaOf(f);
+      const r = await queueThumb(blob, type);
+      const key = fileKey(id, 'm');
+      await Files.put(key, blob);
+      const cur = await Notes.get(id);
+      cur.media.push({ key, type, mime: blob.type || '', thumb: r.thumb || '', poster: r.poster || '', thumbV: 2 });
+      await Notes.put(cur);
+    }
+    galleryToEnd = id;
+  } catch (e) {
+    alert('Hinzufügen hat nicht geklappt: ' + (e.message || e) + '\n\nIst das iPhone vielleicht voll?');
+  } finally {
+    editing = false;
+    if (location.hash === '#/n/' + id) route();
+  }
 }
 
 function editNote(n) {
   editing = true;
   setHeader('Notiz ändern', true);
+  const gone = new Set();
   view.innerHTML = `<div class="section stack">
     <label>Überschrift<input type="text" id="eT" value="${esc(n.title)}" placeholder="${esc(titleOf(n))}"></label>
     <label>Zusammenfassung<textarea id="eS" rows="9">${esc(n.summary)}</textarea></label>
-    <p class="hint">Das wörtliche Transkript und die Originalaufnahme bleiben immer unverändert.</p>
+    ${n.media.length ? `<div><b>Fotos/Videos</b><p class="hint">Zum Entfernen auf ✕ tippen.</p>
+      <div class="strip">${n.media.map((m, i) => `<div class="sitem${m.type === 'video' ? ' vid' : ''}" id="em${i}">
+        <span class="sthumb">${m.thumb ? `<img src="${m.thumb}" alt="">` : icon(m.type === 'video' ? 'video' : 'camera', 22)}</span>
+        <button class="sdel" data-i="${i}" aria-label="Entfernen">✕</button></div>`).join('')}</div></div>` : ''}
+    <p class="hint">Die Sprachaufnahmen und das wörtliche Transkript bleiben immer unverändert.</p>
     <button class="btn big primary" id="eSave">Speichern</button>
     <button class="btn big" id="eCancel">Abbrechen</button>
   </div>`;
+  view.querySelectorAll('.sdel').forEach(b => b.addEventListener('click', () => {
+    const key = n.media[+b.dataset.i].key;
+    gone.has(key) ? gone.delete(key) : gone.add(key);
+    $('#em' + b.dataset.i).classList.toggle('gone', gone.has(key));
+    b.textContent = gone.has(key) ? '↺' : '✕';
+  }));
   $('#eSave').addEventListener('click', async () => {
     const cur = await Notes.get(n.id);
     if (!cur) return location.replace('#/');
     cur.title = $('#eT').value.trim();
     cur.summary = $('#eS').value.trim();
+    cur.media = cur.media.filter(m => !gone.has(m.key));
     await Notes.put(cur);
+    for (const key of gone) await Files.del(key);
     route();
   });
   $('#eCancel').addEventListener('click', route);
@@ -531,8 +744,10 @@ const slug = s => s.toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').repl
 
 async function shareNote(n, media) {
   const title = titleOf(n);
-  const text = [title, fmtDate(n.created), n.summary, n.transcript ? 'Wörtlich:\n' + n.transcript : ''].filter(Boolean).join('\n\n');
-  const files = media ? [new File([media], `${slug(title)}.${extOf(media.type)}`, { type: media.type })] : [];
+  const tr = transcriptOf(n);
+  const text = [title, fmtDate(n.created), n.summary, tr ? 'Wörtlich:\n' + tr : ''].filter(Boolean).join('\n\n');
+  const blobs = media.filter(Boolean);
+  const files = blobs.map((b, i) => new File([b], `${slug(title)}${blobs.length > 1 ? '-' + (i + 1) : ''}.${extOf(b.type)}`, { type: b.type }));
   try {
     if (files.length && navigator.canShare?.({ files })) await navigator.share({ files, title, text });
     else if (navigator.share) await navigator.share({ title, text });
@@ -543,14 +758,41 @@ async function shareNote(n, media) {
 }
 
 // ---------- Auswertung mit Gemini ----------
-const PROMPT = `Du bekommst eine Sprachnotiz auf Deutsch. Die Aufnahme beschreibt ein Foto oder Video, das dazu gemacht wurde – oft aus der Werkstatt (Restaurierung alter Autos, Handwerk), aber nicht immer.
+const RULES_TRANSKRIPT = 'wortgetreue Abschrift auf Deutsch. Nichts weglassen, nichts umformulieren, nichts ergänzen – nur Satzzeichen und Absätze setzen. Fachbegriffe, Maße, Gewindegrößen (z. B. M6, M8x1,25), Drehmomente (Nm), Teilenummern und Zahlen exakt übernehmen. Unverständliche Stellen als [unverständlich] markieren.';
+
+const PROMPT = `Du bekommst eine Sprachnotiz auf Deutsch. Die Aufnahme beschreibt Fotos oder Videos, die dazu gemacht wurden – oft aus der Werkstatt (Restaurierung alter Autos, Handwerk), aber nicht immer.
 
 Liefere drei Felder:
-- "transkript": wortgetreue Abschrift auf Deutsch. Nichts weglassen, nichts umformulieren, nichts ergänzen – nur Satzzeichen und Absätze setzen. Fachbegriffe, Maße, Gewindegrößen (z. B. M6, M8x1,25), Drehmomente (Nm), Teilenummern und Zahlen exakt übernehmen. Unverständliche Stellen als [unverständlich] markieren.
+- "transkript": ${RULES_TRANSKRIPT}
 - "titel": kurze, konkrete Überschrift mit höchstens 8 Wörtern, am besten Bauteil + Tätigkeit (z. B. "Kotflügel hinten links: M6-Bohrung setzen").
 - "zusammenfassung": das Wichtigste als kurze Stichpunkte, jede Zeile beginnt mit "• ". Arbeitsschritte, Maße, benötigte Teile und offene To-dos zuerst. Nur was in der Aufnahme vorkommt, nichts dazudichten.
 
 Ist die Aufnahme leer oder unverständlich: transkript = "", titel = "Ohne verständliche Sprachaufnahme", zusammenfassung = "".`;
+
+// Nachtrag: neue Aufnahme + bisheriger Stand → Transkript des Nachtrags und aktualisierte Zusammenfassung.
+const promptNachtrag = (n, prev) => `Du bekommst einen NACHTRAG als Sprachnotiz auf Deutsch. Er ergänzt eine bestehende Notiz – oft aus der Werkstatt (Restaurierung alter Autos, Handwerk), z. B. "Teil ist bestellt" oder "Erledigt, hat gepasst".
+
+Bisheriger Stand der Notiz:
+Überschrift: ${n.title || '(keine)'}
+Zusammenfassung:
+${n.summary || '(noch keine)'}
+${prev.length ? `
+Frühere Aufnahmen (wörtlich):
+${prev.map(a => `[${fmtDate(a.created)}] ${a.transcript}`).join('\n')}
+` : ''}
+Liefere zwei Felder:
+- "transkript": ${RULES_TRANSKRIPT} Nur die NEUE Aufnahme abschreiben, nicht die früheren.
+- "zusammenfassung": die aktualisierte, vollständige Zusammenfassung als kurze Stichpunkte, jede Zeile beginnt mit "• ". Die bisherigen Punkte samt ihrer Formulierung übernehmen (sie können von Hand geändert worden sein), außer der Nachtrag ändert sie. Was laut Nachtrag erledigt ist, mit "✓" kennzeichnen (z. B. "• ✓ Dichtung erneuert"). Neue Informationen aus dem Nachtrag ergänzen. Nichts dazudichten.
+
+Ist die neue Aufnahme leer oder unverständlich: transkript = "", zusammenfassung = die bisherige Zusammenfassung unverändert.`;
+
+const schemaOf = fields => ({
+  type: 'OBJECT',
+  properties: Object.fromEntries(fields.map(f => [f, { type: 'STRING' }])),
+  required: fields, propertyOrdering: fields,
+});
+const SCHEMA_NEU = schemaOf(['transkript', 'titel', 'zusammenfassung']);
+const SCHEMA_NACHTRAG = schemaOf(['transkript', 'zusammenfassung']);
 
 const busy = new Set();
 let queueRunning = false;
@@ -567,19 +809,29 @@ async function processQueue() {
   } finally { queueRunning = false; }
 }
 
+// Wertet alle noch offenen Aufnahmen einer Notiz der Reihe nach aus.
 async function processNote(id) {
   busy.add(id); changed(id);
   try {
-    const audio = await Files.get(id + ':audio');
-    if (!audio) throw Object.assign(new Error('Sprachaufnahme fehlt.'), { retry: false });
-    const r = await transcribe(audio);
-    const n = await Notes.get(id);
-    if (n) {
-      Object.assign(n, {
-        title: (r.titel || '').trim(), summary: (r.zusammenfassung || '').trim(),
-        transcript: (r.transkript || '').trim(), status: 'fertig', error: '',
-      });
-      await Notes.put(n);
+    for (;;) {
+      const n = await Notes.get(id);
+      if (!n) return;
+      const a = n.audios.find(x => !x.done);
+      if (!a) { n.status = 'fertig'; n.error = ''; await Notes.put(n); return; }
+      const blob = await Files.get(a.key);
+      if (!blob) throw fail('Sprachaufnahme fehlt.');
+      const prev = n.audios.filter(x => x.done && x.transcript);
+      const erste = !n.audios.some(x => x.done) && !n.summary;
+      const r = erste ? await transcribe(blob, PROMPT, SCHEMA_NEU) : await transcribe(blob, promptNachtrag(n, prev), SCHEMA_NACHTRAG);
+      const cur = await Notes.get(id);
+      if (!cur) return;
+      const ca = cur.audios.find(x => x.key === a.key);
+      if (ca) { ca.transcript = (r.transkript || '').trim(); ca.done = true; }
+      if (!cur.title && r.titel) cur.title = r.titel.trim();
+      if ((r.zusammenfassung || '').trim()) cur.summary = r.zusammenfassung.trim();
+      cur.status = cur.audios.some(x => !x.done) ? 'wartet' : 'fertig';
+      cur.error = '';
+      await Notes.put(cur);
     }
   } catch (e) {
     console.error(e);
@@ -593,7 +845,7 @@ async function processNote(id) {
 
 const fail = (msg, retry = false) => Object.assign(new Error(msg), { retry });
 
-async function transcribe(blob) {
+async function transcribe(blob, prompt, schema) {
   let audio = blob;
   try { audio = await Promise.race([toWav16k(blob), new Promise((_, rej) => setTimeout(() => rej(new Error('Zeitüberschreitung')), 15000))]); } catch (e) { console.warn('WAV-Umwandlung fehlgeschlagen, sende Original', e); }
   const mimeType = audio.type === 'audio/wav' ? 'audio/wav' : (audio.type || 'audio/mp4').split(';')[0];
@@ -601,17 +853,8 @@ async function transcribe(blob) {
   if (data.length > 19e6) throw fail('Die Aufnahme ist zu lang für die Auswertung.');
 
   const body = JSON.stringify({
-    contents: [{ role: 'user', parts: [{ inlineData: { mimeType, data } }, { text: PROMPT }] }],
-    generationConfig: {
-      temperature: 0.2,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'OBJECT',
-        properties: { transkript: { type: 'STRING' }, titel: { type: 'STRING' }, zusammenfassung: { type: 'STRING' } },
-        required: ['transkript', 'titel', 'zusammenfassung'],
-        propertyOrdering: ['transkript', 'titel', 'zusammenfassung'],
-      },
-    },
+    contents: [{ role: 'user', parts: [{ inlineData: { mimeType, data } }, { text: prompt }] }],
+    generationConfig: { temperature: 0.2, responseMimeType: 'application/json', responseSchema: schema },
   });
 
   if (!S.model) await refreshModels(S.key);
@@ -816,23 +1059,32 @@ async function exportBackup() {
     if (!notes.length) { out.innerHTML = '<p class="hint">Noch keine Notizen vorhanden.</p>'; return; }
     const entries = [], meta = [], txt = [];
     for (const n of notes) {
-      const m = { ...n, files: {} };
-      const media = n.mediaType ? await Files.get(n.id + ':media') : null;
-      const audio = n.hasAudio ? await Files.get(n.id + ':audio') : null;
-      if (media) { m.files.media = `medien/${n.id}-${n.mediaType === 'video' ? 'video' : 'foto'}.${extOf(media.type)}`; entries.push({ name: m.files.media, blob: media }); }
-      if (audio) { m.files.audio = `medien/${n.id}-sprache.${extOf(audio.type)}`; entries.push({ name: m.files.audio, blob: audio }); }
+      const m = { ...n, files: { media: [], audio: [] } };
+      for (const [i, x] of n.media.entries()) {
+        const b = await Files.get(x.key);
+        const name = b ? `medien/${n.id}-${i + 1}-${x.type === 'video' ? 'video' : 'foto'}.${extOf(b.type || x.mime)}` : '';
+        if (b) entries.push({ name, blob: b });
+        m.files.media.push(name);
+      }
+      for (const [i, x] of n.audios.entries()) {
+        const b = await Files.get(x.key);
+        const name = b ? `medien/${n.id}-sprache-${i + 1}.${extOf(b.type || x.mime)}` : '';
+        if (b) entries.push({ name, blob: b });
+        m.files.audio.push(name);
+      }
       meta.push(m);
-      txt.push(`### ${titleOf(n)}\n${fmtDate(n.created)}\n${m.files.media ? 'Datei: ' + m.files.media + '\n' : ''}\n${n.summary}\n\nWörtlich:\n${n.transcript}\n`);
+      const dateien = m.files.media.filter(Boolean);
+      txt.push(`### ${titleOf(n)}\n${fmtDate(n.created)}\n${dateien.length ? 'Dateien: ' + dateien.join(', ') + '\n' : ''}\n${n.summary}\n\nWörtlich:\n${transcriptOf(n)}\n`);
     }
     entries.unshift(
-      { name: 'notizen.json', blob: new Blob([JSON.stringify({ app: 'fotonotiz', version: 1, exported: Date.now(), notes: meta })], { type: 'application/json' }) },
+      { name: 'notizen.json', blob: new Blob([JSON.stringify({ app: 'fotonotiz', version: 2, exported: Date.now(), notes: meta })], { type: 'application/json' }) },
       { name: 'notizen.txt', blob: new Blob([txt.join('\n')], { type: 'text/plain' }) },
     );
     const zip = await makeZip(entries);
     const d = new Date();
     const name = `fotonotiz-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.zip`;
     const file = new File([zip], name, { type: 'application/zip' });
-    out.innerHTML = `<button class="btn big primary" id="expSave">📤 Sicherung speichern (${mb(file.size)} MB)</button>
+    out.innerHTML = `<button class="btn big primary" id="expSave">${icon('share', 20)} Sicherung speichern (${mb(file.size)} MB)</button>
       <p class="hint">Im nächsten Fenster „In Dateien sichern“ wählen.</p>`;
     $('#expSave').addEventListener('click', async () => {
       try {
@@ -851,6 +1103,7 @@ async function exportBackup() {
   }
 }
 
+// Liest alte (eine Datei je Notiz) und neue Sicherungen (Listen).
 async function importBackup(file) {
   const zip = await readZip(file);
   if (!zip['notizen.json']) throw new Error('Das ist keine Sicherung dieser App.');
@@ -858,9 +1111,12 @@ async function importBackup(file) {
   let added = 0, skipped = 0;
   for (const m of data.notes || []) {
     if (await Notes.get(m.id)) { skipped++; continue; }
-    const { files = {}, ...n } = m;
-    if (files.media && zip[files.media]) await Files.put(n.id + ':media', new Blob([zip[files.media]], { type: n.mediaMime }));
-    if (files.audio && zip[files.audio]) await Files.put(n.id + ':audio', new Blob([zip[files.audio]], { type: n.audioMime }));
+    const { files = {}, ...raw } = m;
+    const n = norm(raw);
+    const list = x => (Array.isArray(x) ? x : x ? [x] : []);
+    const mf = list(files.media), af = list(files.audio);
+    for (const [i, x] of n.media.entries()) if (mf[i] && zip[mf[i]]) await Files.put(x.key, new Blob([zip[mf[i]]], { type: x.mime }));
+    for (const [i, x] of n.audios.entries()) if (af[i] && zip[af[i]]) await Files.put(x.key, new Blob([zip[af[i]]], { type: x.mime }));
     if (n.status === 'wartet') n.error = '';
     await Notes.put(n);
     added++;
